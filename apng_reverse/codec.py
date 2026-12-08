@@ -140,6 +140,40 @@ def encode_rgba_frame(rgba: bytes | bytearray, width: int, height: int,
     return compressor.compress(bytes(filtered)) + compressor.flush()
 
 
+def decode_rgba_frame(blob: bytes | bytearray, width: int, height: int) -> bytes:
+    """解码 :func:`encode_rgba_frame` 产出的单帧 zlib 流。
+
+    该编码固定每行前缀 filter=0（None），因此解压后去掉每行 1 字节
+    filter 标记即可得到 ``width*height*4`` 的原始 RGBA 字节。
+    """
+    try:
+        raw = zlib.decompressobj().decompress(bytes(blob))
+    except zlib.error as exc:
+        raise APNGError(
+            IMAGE_DATA_CORRUPT, f"帧暂存 zlib 流解压失败：{exc}"
+        ) from exc
+    row_bytes = width * CHANNELS
+    stride = row_bytes + 1
+    expected = height * stride
+    if len(raw) != expected:
+        raise APNGError(
+            IMAGE_DATA_CORRUPT,
+            f"解码帧长度不符：期望 {expected} 字节（含 filter 标记），"
+            f"实际 {len(raw)}",
+        )
+    out = bytearray(height * row_bytes)
+    for r in range(height):
+        src = r * stride
+        if raw[src] != 0:
+            raise APNGError(
+                IMAGE_DATA_CORRUPT,
+                f"暂存帧第 {r} 行 filter 类型为 {raw[src]}，本流水线仅写 filter=0",
+            )
+        dst = r * row_bytes
+        out[dst:dst + row_bytes] = raw[src + 1:src + stride]
+    return bytes(out)
+
+
 def unfilter_scanline(
     filter_type: int,
     line: bytearray,

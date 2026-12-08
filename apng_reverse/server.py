@@ -18,8 +18,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import resource
 import shutil
 import sys
 import tempfile
@@ -35,12 +37,51 @@ from .errors import (
     BAD_REQUEST,
     INTERNAL,
     REQUEST_TOO_LARGE,
+    STORAGE_LIMIT,
     TRUNCATED,
 )
-from .reverse import build_reversed_spill, write_reversed_apng
+from .reverse import (
+    FILE_WRITE_LIMIT_BYTES,
+    build_reversed_animation,
+    write_reversed_apng,
+)
 
 MAX_REQUEST_BYTES = 256 * 1024 * 1024  # 256 MiB 上传上限
 READ_BLOCK = 64 * 1024
+
+
+def fsize_limit_bytes() -> Optional[int]:
+    """返回本进程 RLIMIT_FSIZE 的软上限（字节）；无限制时返回 None。
+
+    Docker Compose 的 ``ulimits.fsize`` 或 shell 的 ``ulimit -f`` 都会
+    落到这个进程级限制上，/healthz 据此向调用方明示当前暂存写入限额。
+    """
+    try:
+        soft, _hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    except (AttributeError, ValueError):
+        return None
+    infinity = getattr(resource, "RLIM_INFINITY", -1)
+    if soft == infinity or soft >= (1 << 63):
+        return None
+    return int(soft)
+
+
+def _write_spool(fh, data: bytes, where: str) -> None:
+    """写暂存文件；把 RLIMIT_FSIZE 触发的 EFBIG 转成结构化 APNGError。"""
+    try:
+        fh.write(data)
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise APNGError(
+                STORAGE_LIMIT,
+                f"{where} 写入触及 Linux 单文件写入上限 RLIMIT_FSIZE "
+                f"（当前 {fsize_limit_bytes()} 字节；交付环境为 "
+                f"{FILE_WRITE_LIMIT_BYTES // (1024 * 1024)} MiB），"
+                "请在更大暂存配额下重试或缩小输入",
+                extra={"errno": exc.errno,
+                       "fsize_limit_bytes": fsize_limit_bytes()},
+            ) from exc
+        raise
 
 # 同一时刻只执行一个正向合成，压低峰值 RSS / 临时盘占用；
 # 倒序编码阶段缓冲很小，不占用该锁。
@@ -165,11 +206,11 @@ def _extract_multipart_file(body_path: str, out_path: str,
             data = carry + chunk
             idx = data.find(term)
             if idx >= 0:
-                dst.write(data[:idx])
+                _write_spool(dst, data[:idx], "multipart 文件部件")
                 found = True
                 break
             if len(data) > keep:
-                dst.write(data[:-keep])
+                _write_spool(dst, data[:-keep], "multipart 文件部件")
                 carry = data[-keep:]
             else:
                 carry = data
@@ -227,7 +268,13 @@ class ReverseHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "service": "apng-reverse",
                 "version": __version__,
-                "limits": {"max_side_px": 512, "format": "RGBA8 non-interlaced"},
+                "limits": {
+                    "max_side_px": 512,
+                    "format": "RGBA8 non-interlaced",
+                    "max_request_bytes": MAX_REQUEST_BYTES,
+                    "file_write_limit_bytes": fsize_limit_bytes(),
+                    "temp_budget_bytes": FILE_WRITE_LIMIT_BYTES,
+                },
             })
         elif path in ("/", "/index.html"):
             host = self.headers.get("Host", "127.0.0.1:8080")
@@ -280,7 +327,7 @@ class ReverseHandler(BaseHTTPRequestHandler):
                         TRUNCATED,
                         f"请求体读取中断：声明 {length} 字节，还差 {remaining} 字节",
                     )
-                out.write(chunk)
+                _write_spool(out, chunk, "请求体暂存")
                 remaining -= len(chunk)
         return body_path
 
@@ -310,10 +357,12 @@ class ReverseHandler(BaseHTTPRequestHandler):
         try:
             body_path = self._read_request_body(req_dir)
             input_path = self._resolve_input(body_path, req_dir)
-            frames_raw = os.path.join(req_dir, "frames.raw")
+            # 压缩帧暂存：240 帧样片约 2.8 MiB（旧 raw frames 为 240 MiB，
+            # 会突破 32 MiB 的 RLIMIT_FSIZE 单文件写入上限）。
+            frames_store = os.path.join(req_dir, "frames.zlib")
 
             with _build_semaphore:
-                meta = build_reversed_spill(input_path, frames_raw)
+                meta = build_reversed_animation(input_path, frames_store)
 
             # 校验与合成全部成功后才发送 200 响应头，保证坏片返回错误 JSON
             filename = "reversed_apng_512.apng"
@@ -340,13 +389,15 @@ class ReverseHandler(BaseHTTPRequestHandler):
                 self.log_message("client disconnected while streaming result")
                 return
             self.log_message(
-                "reverse ok frames=%d %dx%d -> %s",
+                "reverse ok frames=%d %dx%d store=%s -> %s",
                 meta.frame_count, meta.width, meta.height,
+                f"{os.path.getsize(frames_store) / 1048576:.2f}MiB",
                 filename,
             )
         except APNGError as exc:
             if not response_started:
-                self._send_error(400 if exc.code != REQUEST_TOO_LARGE else 413, exc)
+                status = 413 if exc.code in (REQUEST_TOO_LARGE, STORAGE_LIMIT) else 400
+                self._send_error(status, exc)
             else:
                 # 响应头已发出后才失败（编码阶段理论上只可能是 IO/落盘）
                 self.close_connection = True
@@ -376,9 +427,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     httpd = create_server(args.host, args.port)
+    fsize = fsize_limit_bytes()
+    fsize_text = f"{fsize} 字节 ({fsize / 1048576:.0f} MiB)" if fsize is not None else "unlimited"
     sys.stderr.write(
         f"[apng-reverse] APNG reverse API v{__version__} "
         f"listening on http://{args.host}:{args.port}\n"
+        f"[apng-reverse] RLIMIT_FSIZE 单文件写入上限 = {fsize_text}；"
+        f"压缩帧暂存预算 {FILE_WRITE_LIMIT_BYTES // (1024 * 1024)} MiB/请求\n"
     )
     sys.stderr.flush()
     try:

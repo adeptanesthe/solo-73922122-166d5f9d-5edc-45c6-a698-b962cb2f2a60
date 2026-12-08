@@ -25,6 +25,21 @@ REPO = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT = REPO / "samples" / "sample_512x512_240.apng"
 
 
+def check_health(base: str) -> None:
+    """打印健康状态与服务进程的单文件写入限额（32 MiB 部署应回显 33554432）。"""
+    try:
+        with urllib.request.urlopen(base.rstrip("/") + "/healthz", timeout=10) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+    except OSError as exc:
+        print(f"警告：无法访问 {base}/healthz：{exc}", file=sys.stderr)
+        return
+    limits = health.get("limits", {})
+    fsize = limits.get("file_write_limit_bytes")
+    fsize_text = f"{fsize} 字节（{fsize / 1048576:.0f} MiB）" if fsize else "无限制"
+    print(f"服务健康：ok={health.get('ok')} version={health.get('version')} "
+          f"RLIMIT_FSIZE={fsize_text}")
+
+
 def post_raw(base: str, payload: bytes, content_type: str = "image/apng") -> bytes:
     req = urllib.request.Request(
         base.rstrip("/") + "/api/v1/reverse",
@@ -70,6 +85,7 @@ def main() -> int:
         "/tmp/reversed_by_client.apng")
     base = sys.argv[3] if len(sys.argv) > 3 else "http://127.0.0.1:8080"
 
+    check_health(base)
     print(f"POST {base}/api/v1/reverse  raw body <- {input_path}")
     result = post_raw(base, input_path.read_bytes())
     output_path.write_bytes(result)

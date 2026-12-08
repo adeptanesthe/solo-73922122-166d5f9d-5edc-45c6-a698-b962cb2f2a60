@@ -11,6 +11,15 @@ services:
     environment:
       APNG_REVERSE_HOST: "0.0.0.0"
       APNG_REVERSE_PORT: "8080"
+    # 展柜现场暂存空间有限：给服务进程设置 Linux 单文件写入上限
+    # RLIMIT_FSIZE = 32 MiB（Docker ulimits 的 fsize 单位为字节，
+    # 等价于 shell 的 `ulimit -f 32768`（1024 字节块））。
+    # 服务已改为“每帧压缩后追加到单个 frames.zlib（240 帧样片约 2.8 MiB）”，
+    # 单次请求临时目录总峰值约 4 MiB，在此限额下正常片/截断片均可处理。
+    ulimits:
+      fsize:
+        soft: 33554432   # 32 * 1024 * 1024
+        hard: 33554432
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3); sys.exit(0 if r.status==200 else 1)"]

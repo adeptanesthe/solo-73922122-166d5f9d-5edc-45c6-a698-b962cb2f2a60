@@ -26,7 +26,12 @@ sys.path.insert(0, str(REPO))
 
 from apng_reverse import codec  # noqa: E402
 from apng_reverse.errors import APNGError  # noqa: E402
-from apng_reverse.reverse import build_reversed_spill, convert_to_file  # noqa: E402
+from apng_reverse.reverse import (  # noqa: E402
+    CompressedFrameStore,
+    build_reversed_animation,
+    build_reversed_spill,
+    convert_to_file,
+)
 from apng_reverse.server import create_server  # noqa: E402
 
 SAMPLE = REPO / "samples" / "sample_512x512_240.apng"
@@ -227,8 +232,9 @@ class SamplePipelineTests(unittest.TestCase):
             raise unittest.SkipTest(
                 "样片未生成，先运行 python3 samples/make_samples.py")
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.frames_raw = str(Path(cls.tmp.name) / "frames.raw")
-        cls.meta = build_reversed_spill(str(SAMPLE), cls.frames_raw)
+        # 新流水线：压缩帧暂存 frames.zlib（32 MiB 限额下约 2.8 MiB）
+        cls.store_path = str(Path(cls.tmp.name) / "frames.zlib")
+        cls.meta = build_reversed_animation(str(SAMPLE), cls.store_path)
         cls.gen = load_generator()
 
     @classmethod
@@ -245,9 +251,19 @@ class SamplePipelineTests(unittest.TestCase):
         for i in range(240):
             self.assertEqual(m.delays[i], self.gen.delay_for(i),
                              f"delay mismatch at frame {i}")
-        # 落盘大小 = N * W * H * 4
-        self.assertEqual(Path(m.frames_raw).stat().st_size,
-                         240 * 512 * 512 * 4)
+        # 压缩暂存：索引完整、文件远小于 32 MiB 单文件写入/总暂存上限，
+        # 且索引长度之和恰好覆盖整个暂存文件（连续追加、无空洞）
+        store = Path(m.store_path)
+        self.assertTrue(store.exists())
+        self.assertEqual(len(m.store_index), 240)
+        self.assertLess(store.stat().st_size, 32 * 1024 * 1024)
+        self.assertEqual(
+            sum(length for _off, length in m.store_index),
+            store.stat().st_size,
+        )
+        for off, length in m.store_index:
+            self.assertGreater(length, 0)
+            self.assertGreaterEqual(off, 0)
 
     def test_source_controls_cover_tricky_features(self):
         _ihdr, actl, fctls = read_controls(SAMPLE)
@@ -294,16 +310,77 @@ class SamplePipelineTests(unittest.TestCase):
         for k, (_, c) in enumerate(fctls):
             self.assertEqual((c["delay_num"], c["delay_den"]),
                              src_delays[239 - k])
-        # 像素：把输出再走一次合成（全 SOURCE 恒等），与原片落盘 F[239-k] 比对
+        # 像素：把输出再走一次正向合成（输出帧全为全画布 SOURCE/NONE，
+        # 合成恒等），与压缩暂存中还原出的原片完整帧 F[239-k] 逐字节比对
         out_raw = str(Path(self.tmp.name) / "out_frames.raw")
         out_meta = build_reversed_spill(str(out), out_raw)
-        src_bytes = Path(self.meta.frames_raw).read_bytes()
         out_bytes = Path(out_meta.frames_raw).read_bytes()
         fb = 512 * 512 * 4
         for k in range(240):
             a = out_bytes[k * fb:(k + 1) * fb]
-            b = src_bytes[(239 - k) * fb:(240 - k) * fb]
-            self.assertEqual(a, b, f"倒序帧 {k} 与原片完整帧 {239-k} 不一致")
+            b = self.meta.read_frame_rgba(239 - k)
+            self.assertEqual(a, b,
+                             f"倒序帧 {k} 与原片完整帧 {239 - k} 不一致")
+
+    def test_stored_blobs_match_fresh_raw_composite(self):
+        """压缩暂存的每一帧解压后必须等于一次性 raw 合成的对应完整帧。"""
+        with tempfile.TemporaryDirectory() as td:
+            raw_path = str(Path(td) / "frames.raw")
+            raw_meta = build_reversed_spill(str(SAMPLE), raw_path)
+            raw_bytes = Path(raw_meta.frames_raw).read_bytes()
+            fb = 512 * 512 * 4
+            for i in range(240):
+                self.assertEqual(
+                    self.meta.read_frame_rgba(i),
+                    raw_bytes[i * fb:(i + 1) * fb],
+                    f"暂存帧 {i} 与 raw 合成帧不一致",
+                )
+
+
+class CompressedStoreTests(unittest.TestCase):
+    """32 MiB 暂存限额相关的单元保障。"""
+
+    def test_codec_rgba_frame_roundtrip(self):
+        w, h = 5, 3
+        frame = bytearray(w * h * 4)
+        for y in range(h):
+            for x in range(w):
+                i = (y * w + x) * 4
+                frame[i:i + 4] = bytes(
+                    ((x * 51) & 0xFF, (y * 85) & 0xFF,
+                     (x + y * 7) & 0xFF, (x * 40 + y * 30) & 0xFF)
+                )
+        blob = codec.encode_rgba_frame(bytes(frame), w, h, 6)
+        self.assertEqual(codec.decode_rgba_frame(blob, w, h), bytes(frame))
+
+    def test_store_budget_guard_raises_structured_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = str(Path(td) / "store.zlib")
+            # 确定性“噪声”帧（不可压缩，zlib 流远大于预算），预算故意压到 64 字节
+            noisy = bytes(
+                (i * 37 + (i >> 3) * 11 + (i & 7) * 5) & 0xFF
+                for i in range(32 * 32 * 4)
+            )
+            store = CompressedFrameStore(path, compress_level=6, budget=64)
+            try:
+                with self.assertRaises(APNGError) as cm:
+                    store.emit(0, bytearray(noisy), 32, 32)
+                self.assertEqual(cm.exception.code, "STORAGE_LIMIT")
+                self.assertIn("预算", cm.exception.message)
+            finally:
+                store.close()
+            # 失败后文件句柄已关闭，临时目录可被整体清理
+            self.assertTrue(Path(path).exists())
+
+    def test_sample_store_fits_32mib_per_file_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = str(Path(td) / "frames.zlib")
+            meta = build_reversed_animation(str(SAMPLE), path)
+            size = Path(path).stat().st_size
+            self.assertLess(size, 32 * 1024 * 1024)
+            # 240 个单帧 blob 各自也远小于 32 MiB（索引长度即 blob 长度）
+            self.assertLess(max(length for _o, length in meta.store_index),
+                            32 * 1024 * 1024)
 
 
 class BadSampleTests(unittest.TestCase):
@@ -355,6 +432,7 @@ class HttpApiTests(unittest.TestCase):
             self.assertEqual(r.status, 200)
             payload = json.loads(r.read())
             self.assertTrue(payload["ok"])
+            self.assertIn("file_write_limit_bytes", payload["limits"])
             conn.close()
 
             conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=30)

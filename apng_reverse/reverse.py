@@ -1,20 +1,32 @@
-"""APNG 倒放核心流水线。
+"""APNG 倒放核心流水线（32 MiB 暂存限额适配）。
 
 为什么不能直接把帧块倒序拼接：
 APNG 的每一帧通常只是一个局部矩形，配合 ``blend_op``（替换/Alpha 叠加）
 与 ``dispose_op``（保留/清背景/恢复前一画面）共同决定观众看到的完整画面。
 直接倒排块会让合成状态与 disposal 顺序错乱，产生残影。
 
-本模块的做法（内存有界）：
+本模块的做法（内存/磁盘均有界，且兼容 Linux 单文件写入上限）：
 1. 顺序解析整个文件：校验签名、每个分块 CRC、IHDR 输入契约、fcTL 矩形边界、
    末帧是否截断；任何错误都抛出带偏移的 :class:`APNGError`，拒绝生成。
-2. 按 APNG 规范正向模拟合成，得到每一帧“观众实际看到的完整画布” F_i；
-   每帧 512x512x4 ≈ 1 MiB，不常驻内存，而是顺序写入临时 ``frames.raw``
-   （N 帧共 N*W*H*4 字节磁盘），同时记录每帧原始 delay_num/den。
-3. 按 i = N-1 .. 0 从 ``frames.raw`` 读回完整帧，重新编码为“每帧都是
-   全画布、SOURCE、dispose=NONE”的新 APNG，delay 原样照搬，流式写出。
+   全部校验与正向合成在发送任何成功响应头之前完成，因此坏片一律在
+   “下载开始前”返回 400 JSON 并标出原文件出错位置。
+2. 按 APNG 规范正向模拟合成，得到每一帧“观众实际看到的完整画布” F_i
+   （512x512 RGBA 每帧 1 MiB）。每完成一帧，立即用与输出相同的
+   ``encode_rgba_frame(level=6)`` 压成约 8–14 KiB 的 zlib 流，顺序追加到
+   请求临时目录下的单个 ``frames.zlib``，内存只保留 (offset, length) 索引
+   与每帧 delay。
+   交付样片 240 帧压缩后合计约 **2.8 MiB**（旧实现的 ``frames.raw`` 为
+   240 MiB，会在 ``RLIMIT_FSIZE=32 MiB`` 下于第 33 帧触发 EFBIG/SIGXFSZ
+   并导致 500）。
+3. 按 i = N-1 .. 0 从 ``frames.zlib`` 定位读取对应 zlib 流，直接打包成
+   “每帧全画布、SOURCE、dispose=NONE” 的新 APNG 分块流式写出；
+   delay 原样照搬，``acTL.num_plays`` 原样保留。压缩字节与旧管线
+   “先落 raw 再编码”完全一致，故输出像素/字节语义不变。
 
-服务进程峰值 RSS 因此只包含解释器、约 1 MiB 画布与单行/单块缓冲。
+磁盘预算（单次请求）：``request.bin``（原始上传，样片约 0.6 MiB；
+multipart 另加 ``input.apng`` 约 0.6 MiB）+ ``frames.zlib``（样片约
+2.8 MiB），峰值约 4 MiB，远低于 32 MiB 总暂存预算与 32 MiB 单文件
+写入上限；请求目录在服务层 ``finally`` 中整体删除。
 """
 
 from __future__ import annotations
@@ -24,7 +36,7 @@ import shutil
 import struct
 import tempfile
 from dataclasses import dataclass, field
-from typing import BinaryIO, Callable, Optional
+from typing import BinaryIO, Callable, Optional, Protocol
 
 from . import codec
 from .errors import (
@@ -34,9 +46,18 @@ from .errors import (
     FRAME_COUNT_MISMATCH,
     INVALID_STRUCTURE,
     RECT_OUT_OF_BOUNDS,
+    STORAGE_LIMIT,
     TRUNCATED,
     UNSUPPORTED_FORMAT,
 )
+
+#: 展柜现场给服务进程设定的 Linux 单文件写入上限（RLIMIT_FSIZE）：32 MiB。
+#: Docker Compose 以 ``ulimits.fsize: 33554432`` 注入；本机可用
+#: ``ulimit -f 32768``（单位 1024 字节块）等价复现。
+FILE_WRITE_LIMIT_BYTES = 32 * 1024 * 1024
+
+#: 单次请求临时文件总大小峰值预算（题目硬性指标，同样为 32 MiB）。
+TEMP_BUDGET_BYTES = 32 * 1024 * 1024
 
 
 @dataclass
@@ -46,12 +67,145 @@ class AnimationMeta:
     frame_count: int
     num_plays: int
     delays: list[tuple[int, int]] = field(default_factory=list)
+    #: 压缩帧暂存文件（新流水线）：所有帧的 zlib 流顺序拼接于此。
+    store_path: Optional[str] = None
+    #: ``store_index[i] = (offset, length)``：第 i 个原片完整帧的 zlib 流位置。
+    store_index: list[tuple[int, int]] = field(default_factory=list)
+    #: 原始 RGBA 落盘路径（仅旧的 raw-sink 兼容入口使用）。
     frames_raw: Optional[str] = None
     source_path: Optional[str] = None
 
     @property
     def frame_bytes(self) -> int:
         return self.width * self.height * codec.CHANNELS
+
+    def read_stored_blob(self, frame_index: int) -> bytes:
+        """读取第 ``frame_index`` 帧在压缩暂存中的原始 zlib 字节。"""
+        if not self.store_path:
+            raise APNGError(INVALID_STRUCTURE, "压缩帧暂存不存在，无法读回帧数据")
+        if not (0 <= frame_index < len(self.store_index)):
+            raise APNGError(
+                TRUNCATED,
+                f"帧索引 {frame_index} 超出暂存索引范围（共 {len(self.store_index)} 帧）",
+            )
+        offset, length = self.store_index[frame_index]
+        with open(self.store_path, "rb") as store_f:
+            store_f.seek(offset)
+            blob = store_f.read(length)
+        if len(blob) != length:
+            raise APNGError(
+                TRUNCATED,
+                f"读取暂存帧 {frame_index} 的 zlib 数据失败：期望 {length} 字节，"
+                f"实际 {len(blob)}",
+                offset=offset,
+                chunk=f"frames.zlib[{frame_index}]",
+            )
+        return blob
+
+    def read_frame_rgba(self, frame_index: int) -> bytes:
+        """解压并还原第 ``frame_index`` 帧的完整 RGBA 画面（校验/测试用）。"""
+        return codec.decode_rgba_frame(
+            self.read_stored_blob(frame_index), self.width, self.height
+        )
+
+
+class FrameSink(Protocol):
+    """正向合成每完成一帧时接收“观众看到的完整画布”。"""
+
+    def emit(self, frame_index: int, canvas: bytearray,
+             width: int, height: int) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class RawFrameSink:
+    """旧行为：每帧完整 RGBA 原样顺序写入一个文件（N*W*H*4 字节）。
+
+    仅保留给直接调用底层流水线的测试/工具；在 32 MiB 写入限额下处理
+    240 帧样片会触发 EFBIG——服务 API 已改用 :class:`CompressedFrameStore`。
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self._f: Optional[BinaryIO] = open(path, "wb", buffering=1 << 20)
+
+    def emit(self, frame_index: int, canvas: bytearray,
+             width: int, height: int) -> None:
+        assert self._f is not None
+        self._f.write(canvas)
+
+    def close(self) -> None:
+        if self._f is not None:
+            self._f.flush()
+            self._f.close()
+            self._f = None
+
+    def __enter__(self) -> "RawFrameSink":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class CompressedFrameStore:
+    """压缩帧暂存：每帧编码为单个 zlib 流后顺序追加到一个文件。
+
+    - 单文件路径即请求目录内的 ``frames.zlib``，对交付样片约 2.8 MiB，
+      单帧 blob 最大约 14 KiB，任何时刻都远低于 32 MiB 的
+      ``RLIMIT_FSIZE`` 单文件写入上限；
+    - 写入前做累计预算检查，超限抛出带位置的 :class:`APNGError`，
+      而不是让内核以 EFBIG/SIGXFSZ 打断请求；
+    - 索引只存 ``(offset, length)``，240 帧约 2 KB，不占内存预算。
+    """
+
+    def __init__(self, path: str, compress_level: int = 6,
+                 budget: int = TEMP_BUDGET_BYTES):
+        self.path = path
+        self.compress_level = compress_level
+        self.budget = budget
+        self._f: Optional[BinaryIO] = open(path, "wb", buffering=1 << 16)
+        self.index: list[tuple[int, int]] = []
+        self.used = 0
+        self._closed = False
+
+    def emit(self, frame_index: int, canvas: bytearray,
+             width: int, height: int) -> None:
+        assert self._f is not None
+        blob = codec.encode_rgba_frame(
+            canvas, width, height, self.compress_level
+        )
+        if self.used + len(blob) > self.budget:
+            raise APNGError(
+                STORAGE_LIMIT,
+                f"本次请求的临时暂存预算 {self.budget} 字节（32 MiB）已用尽："
+                f"写到第 {frame_index} 帧时本帧压缩数据 {len(blob)} 字节，"
+                f"已用 {self.used} 字节；该输入超出限额下支持的规模",
+                chunk=f"frame[{frame_index}]",
+                extra={
+                    "budget_bytes": self.budget,
+                    "used_bytes": self.used,
+                    "blob_bytes": len(blob),
+                    "store_path": self.path,
+                },
+            )
+        offset = self.used
+        self._f.write(blob)
+        self.used += len(blob)
+        self.index.append((offset, len(blob)))
+
+    def close(self) -> None:
+        if not self._closed:
+            assert self._f is not None
+            self._f.flush()
+            self._f.close()
+            self._f = None
+            self._closed = True
+
+    def __enter__(self) -> "CompressedFrameStore":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 def _read_exact(fp: BinaryIO, n: int, code: str, message: str,
@@ -109,31 +263,16 @@ def _check_rect(fc: dict, width: int, height: int, chunk_offset: int,
         )
 
 
-def build_reversed_spill(
+def _parse_and_composite(
     source_path: str,
-    frames_raw_path: str,
+    sink: FrameSink,
     max_frames: int = 4096,
-) -> AnimationMeta:
-    """解析并正向合成 ``source_path``，把完整帧顺序写入 ``frames_raw_path``。
+) -> tuple[int, int, int, int, list[tuple[int, int]]]:
+    """遍历并正向合成 ``source_path``，每帧完整画面交给 ``sink.emit``。
 
-    成功返回 :class:`AnimationMeta`（含每帧 delay）。任何损坏/越界/截断
-    都抛 :class:`APNGError`，且不会产出可用结果。输出帧文件由本函数
-    负责在成功或异常时关闭。
+    返回 ``(width, height, frame_count, num_plays, delays)``。
+    任何损坏/越界/截断都抛 :class:`APNGError`；本函数不负责清理 ``sink``。
     """
-    with open(frames_raw_path, "wb", buffering=1 << 20) as frames_out:
-        meta = _build_reversed_spill(
-            source_path, frames_out, frames_raw_path, max_frames
-        )
-        frames_out.flush()
-    return meta
-
-
-def _build_reversed_spill(
-    source_path: str,
-    frames_out: BinaryIO,
-    frames_raw_path: str,
-    max_frames: int,
-) -> AnimationMeta:
     with open(source_path, "rb") as fp:
         file_size = os.fstat(fp.fileno()).st_size
 
@@ -175,7 +314,8 @@ def _build_reversed_spill(
         saw_iend = False
 
         def finish_current_frame() -> None:
-            """完成当前帧：收尾解码 -> 写出完整画布 -> 记录 delay -> 应用 disposal。"""
+            """完成当前帧：收尾解码 -> 交给 sink 保存完整画布 -> 记录 delay
+            -> 应用 disposal。"""
             nonlocal decoder, prev_snapshot, fc, frame_index
             if fc is None:
                 return
@@ -184,9 +324,9 @@ def _build_reversed_spill(
                 decoder.finish(error_offset=fc_offset)
             if len(delays) <= frame_index:
                 delays.append((fc["delay_num"], fc["delay_den"]))
-            # 写出该帧“观众看到的完整画面”
-            frames_out.write(canvas)
-            # 应用本帧 disposal（影响下一帧的合成起点；F_i 已落盘）
+            # 写出该帧“观众看到的完整画面”（必须在 disposal 改写画布之前）
+            sink.emit(frame_index, canvas, width, height)
+            # 应用本帧 disposal（影响下一帧的合成起点；F_i 已交给 sink）
             dispose = fc["dispose"]
             rx, ry, rw, rh = fc["x"], fc["y"], fc["width"], fc["height"]
             if dispose == 1:  # APNG_DISPOSE_OP_BACKGROUND：清空帧矩形
@@ -433,8 +573,6 @@ def _build_reversed_spill(
             # 其余辅助块（tEXt/gAMA/sRGB/pHYs/bKGD 等）CRC 已校验，忽略
             chunk_ordinal += 1
 
-        frames_out.flush()
-
         if not saw_iend:
             raise APNGError(
                 TRUNCATED, "未遇到 IEND，APNG 可能被截断",
@@ -460,54 +598,105 @@ def _build_reversed_spill(
             # 兜底：正常路径下 finish 每帧都会记录
             delays = [(10, 100)] * frame_count
 
-        return AnimationMeta(
-            width=width,
-            height=height,
-            frame_count=frame_count,
-            num_plays=num_plays,
-            delays=delays,
-            frames_raw=os.path.abspath(frames_raw_path),
-            source_path=os.path.abspath(source_path),
+        return width, height, frame_count, num_plays, delays
+
+
+def build_reversed_animation(
+    source_path: str,
+    store_path: str,
+    max_frames: int = 4096,
+    compress_level: int = 6,
+) -> AnimationMeta:
+    """解析 + 正向合成，把每帧完整画面压缩追加到 ``store_path``。
+
+    成功返回 :class:`AnimationMeta`（含每帧 delay 与压缩帧索引）。
+    任何损坏/越界/截断/暂存超限都抛 :class:`APNGError`，且不会产出可用结果。
+    存储文件在成功或异常时都会关闭；异常时由调用方清理请求目录。
+    """
+    store = CompressedFrameStore(store_path, compress_level=compress_level)
+    try:
+        width, height, frame_count, num_plays, delays = _parse_and_composite(
+            source_path, store, max_frames
         )
+    except BaseException:
+        store.close()
+        raise
+    store.close()
+    return AnimationMeta(
+        width=width,
+        height=height,
+        frame_count=frame_count,
+        num_plays=num_plays,
+        delays=delays,
+        store_path=os.path.abspath(store_path),
+        store_index=list(store.index),
+        source_path=os.path.abspath(source_path),
+    )
+
+
+def build_reversed_spill(
+    source_path: str,
+    frames_raw_path: str,
+    max_frames: int = 4096,
+) -> AnimationMeta:
+    """兼容入口：解析 + 正向合成，把完整帧以原始 RGBA 顺序写入
+    ``frames_raw_path``（N*W*H*4 字节单文件）。
+
+    服务 API 不使用本入口（240 帧样片 raw 约 240 MiB，超过 32 MiB
+    单文件写入上限）；它保留给 CLI 之外的离线校验/旧测试。
+    """
+    with RawFrameSink(frames_raw_path) as sink:
+        width, height, frame_count, num_plays, delays = _parse_and_composite(
+            source_path, sink, max_frames
+        )
+    return AnimationMeta(
+        width=width,
+        height=height,
+        frame_count=frame_count,
+        num_plays=num_plays,
+        delays=delays,
+        frames_raw=os.path.abspath(frames_raw_path),
+        source_path=os.path.abspath(source_path),
+    )
 
 
 def write_reversed_apng(meta: AnimationMeta, out_write: Callable[[bytes], int],
                         compress_level: int = 6) -> None:
-    """把 ``meta.frames_raw`` 中的完整帧按倒序编码为新 APNG 并写出。
+    """把合成好的完整帧按倒序编码为新 APNG 并写出。
 
     输出每帧均为全画布矩形、blend=SOURCE、dispose=NONE，delay 照搬原片
     对应帧的 ``delay_num/delay_den``（含 den=0 的原始值，由播放器按
     APNG 规则解释为 100）。
+
+    优先直接复用 :attr:`AnimationMeta.store_path` 中预压缩的 zlib 流
+    （与旧管线现场编码逐字节相同）；若只有 ``frames_raw`` 则现场编码。
     """
     n = meta.frame_count
     w, h = meta.width, meta.height
     frame_bytes = meta.frame_bytes
-    if not meta.frames_raw or not os.path.exists(meta.frames_raw):
+
+    store_f: Optional[BinaryIO] = None
+    raw_f: Optional[BinaryIO] = None
+    if meta.store_path and os.path.exists(meta.store_path):
+        store_f = open(meta.store_path, "rb")
+    elif meta.frames_raw and os.path.exists(meta.frames_raw):
+        raw_f = open(meta.frames_raw, "rb")
+    else:
         raise APNGError(INVALID_STRUCTURE, "合成帧临时数据不存在，无法编码倒放结果")
 
-    # PNG 签名不是分块，直接写出
-    out_write(codec.PNG_SIGNATURE)
-    codec.write_chunk(
-        out_write, codec.IHDR,
-        struct.pack(">IIBBBBB", w, h, codec.BIT_DEPTH,
-                    codec.COLOR_TYPE_RGBA, 0, 0, codec.INTERLACE_NONE),
-    )
-    codec.write_chunk(out_write, codec.ACTL, struct.pack(">II", n, meta.num_plays))
+    try:
+        # PNG 签名不是分块，直接写出
+        out_write(codec.PNG_SIGNATURE)
+        codec.write_chunk(
+            out_write, codec.IHDR,
+            struct.pack(">IIBBBBB", w, h, codec.BIT_DEPTH,
+                        codec.COLOR_TYPE_RGBA, 0, 0, codec.INTERLACE_NONE),
+        )
+        codec.write_chunk(out_write, codec.ACTL, struct.pack(">II", n, meta.num_plays))
 
-    seq = 0
-    with open(meta.frames_raw, "rb") as raw:
+        seq = 0
         for k in range(n):
             i = n - 1 - k  # 原片帧序号：倒序
-            raw.seek(i * frame_bytes)
-            frame_rgba = raw.read(frame_bytes)
-            if len(frame_rgba) != frame_bytes:
-                raise APNGError(
-                    TRUNCATED,
-                    f"读取倒序帧 {k}（原帧 {i}）的合成数据失败："
-                    f"期望 {frame_bytes} 字节，实际 {len(frame_rgba)}",
-                    offset=i * frame_bytes,
-                    chunk=f"frames_raw[{i}]",
-                )
             dn, dd = meta.delays[i]
             fctl_data = codec.pack_fctl(
                 seq, w, h, 0, 0, dn, dd,
@@ -516,7 +705,39 @@ def write_reversed_apng(meta: AnimationMeta, out_write: Callable[[bytes], int],
             codec.write_chunk(out_write, codec.FCTL, fctl_data)
             seq += 1
 
-            compressed = codec.encode_rgba_frame(frame_rgba, w, h, compress_level)
+            if store_f is not None:
+                if i >= len(meta.store_index):
+                    raise APNGError(
+                        TRUNCATED, f"缺少原帧 {i} 的压缩暂存索引",
+                        chunk=f"frames.zlib[{i}]",
+                    )
+                offset, length = meta.store_index[i]
+                store_f.seek(offset)
+                compressed = store_f.read(length)
+                if len(compressed) != length:
+                    raise APNGError(
+                        TRUNCATED,
+                        f"读取倒序帧 {k}（原帧 {i}）的压缩数据失败："
+                        f"期望 {length} 字节，实际 {len(compressed)}",
+                        offset=offset,
+                        chunk=f"frames.zlib[{i}]",
+                    )
+            else:
+                assert raw_f is not None
+                raw_f.seek(i * frame_bytes)
+                frame_rgba = raw_f.read(frame_bytes)
+                if len(frame_rgba) != frame_bytes:
+                    raise APNGError(
+                        TRUNCATED,
+                        f"读取倒序帧 {k}（原帧 {i}）的合成数据失败："
+                        f"期望 {frame_bytes} 字节，实际 {len(frame_rgba)}",
+                        offset=i * frame_bytes,
+                        chunk=f"frames_raw[{i}]",
+                    )
+                compressed = codec.encode_rgba_frame(
+                    frame_rgba, w, h, compress_level
+                )
+
             if k == 0:
                 # 倒序后的第 0 帧仍是默认图像，用 IDAT
                 codec.write_chunk(out_write, codec.IDAT, compressed)
@@ -525,18 +746,27 @@ def write_reversed_apng(meta: AnimationMeta, out_write: Callable[[bytes], int],
                 codec.write_chunk(out_write, codec.FDAT, fd_data)
                 seq += 1
 
-    codec.write_chunk(out_write, codec.IEND, b"")
+        codec.write_chunk(out_write, codec.IEND, b"")
+    finally:
+        if store_f is not None:
+            store_f.close()
+        if raw_f is not None:
+            raw_f.close()
 
 
 def convert_to_file(source_path: str, output_path: str,
                     work_dir: Optional[str] = None) -> AnimationMeta:
-    """CLI / 测试用：转换并把倒序 APNG 写到 ``output_path``。"""
+    """CLI / 测试用：转换并把倒序 APNG 写到 ``output_path``。
+
+    全程使用压缩帧暂存（``frames.zlib``，样片约 2.8 MiB），
+    因此在 32 MiB 单文件写入限额下也可运行。
+    """
     own_dir = work_dir is None
     if own_dir:
         work_dir = tempfile.mkdtemp(prefix="apng-reverse-")
-    frames_raw = os.path.join(work_dir, "frames.raw")
+    store_path = os.path.join(work_dir, "frames.zlib")
     try:
-        meta = build_reversed_spill(source_path, frames_raw)
+        meta = build_reversed_animation(source_path, store_path)
         with open(output_path, "wb") as out:
             write_reversed_apng(meta, out.write)
         return meta
