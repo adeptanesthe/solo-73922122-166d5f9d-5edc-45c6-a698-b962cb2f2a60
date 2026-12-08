@@ -1,0 +1,20 @@
+services:
+  apng-reverse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: apng-reverse:1.0.0
+    container_name: apng-reverse
+    ports:
+      # 宿主机 8080 -> 容器 8080；如需改宿主机端口改左侧即可
+      - "8080:8080"
+    environment:
+      APNG_REVERSE_HOST: "0.0.0.0"
+      APNG_REVERSE_PORT: "8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5

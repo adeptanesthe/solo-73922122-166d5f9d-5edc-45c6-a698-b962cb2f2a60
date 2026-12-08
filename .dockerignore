@@ -1,0 +1,12 @@
+.git
+.gitignore
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.tmp
+.DS_Store
+# 本地测试产物
+/tmp/
+/reversed*.apng
